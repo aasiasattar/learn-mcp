@@ -66,16 +66,50 @@ export async function getNote(id: string): Promise<Note | null> {
 	return stored === null ? null : noteSchema.parse(stored);
 }
 
+async function checkCode(kvCursor: string): Promise<string> {
+	const hash = await crypto.subtle.digest(
+		"SHA-256",
+		new TextEncoder().encode(kvCursor),
+	);
+	return Array.from(new Uint8Array(hash).slice(0, 4), (byte) =>
+		byte.toString(16).padStart(2, "0"),
+	).join("");
+}
+
+// Our cursor is "<check code>.<KV's cursor>". KV may answer a made-up cursor
+// with an empty page, and the model would then believe there are no notes. The
+// code lets us spot a made-up, cut-short or altered cursor before we ask KV.
+// It is not a security feature: anyone who reads this code can make a valid one.
+async function toCursor(kvCursor: string): Promise<string> {
+	return `${await checkCode(kvCursor)}.${kvCursor}`;
+}
+
+// Returns KV's own cursor, or null if this isn't a cursor that we made.
+export async function readCursor(cursor: string): Promise<string | null> {
+	const dot = cursor.indexOf(".");
+	const kvCursor = cursor.slice(dot + 1);
+	if (dot === -1 || kvCursor === "") return null;
+	return cursor.slice(0, dot) === (await checkCode(kvCursor)) ? kvCursor : null;
+}
+
+// kvCursor comes from readCursor, never straight from the caller.
 export async function listNotes(
 	limit: number,
-	cursor?: string,
+	kvCursor?: string,
 ): Promise<{ notes: NoteSummary[]; nextCursor?: string }> {
-	const page = await env.NOTES.list({ prefix: KEY_PREFIX, limit, cursor });
+	const page = await env.NOTES.list({
+		prefix: KEY_PREFIX,
+		limit,
+		cursor: kvCursor,
+	});
 	const notes = page.keys.map((key) => ({
 		id: key.name.slice(KEY_PREFIX.length),
 		...noteMetadataSchema.parse(key.metadata),
 	}));
-	return { notes, nextCursor: page.list_complete ? undefined : page.cursor };
+	return {
+		notes,
+		nextCursor: page.list_complete ? undefined : await toCursor(page.cursor),
+	};
 }
 
 // KV's delete doesn't say whether the key existed, so read the note first.

@@ -1,5 +1,5 @@
 import { env, exports } from "cloudflare:workers";
-import { beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const PROTOCOL_VERSION = "2026-07-28";
 const MISSING_ID = "note_0000000000000_00000000";
@@ -109,6 +109,10 @@ function undescribedFields(schema: JsonSchema, path = ""): string[] {
 beforeEach(async () => {
 	const { keys } = await env.NOTES.list();
 	await Promise.all(keys.map((key) => env.NOTES.delete(key.name)));
+});
+
+afterEach(() => {
+	vi.restoreAllMocks();
 });
 
 it("serves only /mcp", async () => {
@@ -286,4 +290,116 @@ it("returns next_cursor only when there are more notes", async () => {
 
 	const seen = [first, second].flatMap((page) => page.data?.notes as { id: string }[]);
 	expect(seen.map((note) => note.id).sort()).toEqual(ids.sort());
+});
+
+const BAD_CURSOR =
+	"That cursor isn't valid. Call list_notes again without a cursor to start from the newest notes.";
+
+it("refuses a cursor it didn't make, before asking KV", async () => {
+	await createNote({ title: "One", body: "Text" });
+	await createNote({ title: "Two", body: "Text" });
+	const first = await callTool("list_notes", { limit: 1 });
+	const real = String(first.data?.next_cursor);
+	const altered = real.slice(0, -1) + (real.endsWith("A") ? "B" : "A");
+
+	const list = vi.spyOn(env.NOTES, "list");
+	for (const cursor of [
+		"page2",
+		".",
+		"00000000.page2",
+		real.slice(0, -1), // cut short
+		real.slice(real.indexOf(".") + 1), // KV's cursor without our check code
+		altered,
+	]) {
+		const reply = await callTool("list_notes", { cursor });
+		expect(reply.isError, cursor).toBe(true);
+		expect(reply.text).toBe(BAD_CURSOR);
+	}
+	expect(list).not.toHaveBeenCalled();
+
+	// The same spy does see a real cursor, so the check above means something.
+	expect((await callTool("list_notes", { cursor: real })).isError).toBe(false);
+	expect(list).toHaveBeenCalledOnce();
+});
+
+it.each(["", "   "])("treats the empty cursor '%s' as no cursor", async (cursor) => {
+	await createNote({ title: "One", body: "Text" });
+	const reply = await callTool("list_notes", { cursor });
+	expect(reply.isError).toBe(false);
+	expect(reply.data).toEqual((await callTool("list_notes")).data);
+	expect(reply.data?.notes).toHaveLength(1);
+});
+
+const BAD_LIMIT =
+	"The limit must be a whole number from 1 to 50. Leave it out to get 20 notes.";
+const NEEDS_ID =
+	"A note ID is required, as text. Use list_notes to find the note, then send its ID exactly as shown.";
+const NEEDS_TITLE =
+	"A title is required, as text. Include the customer or company name, for example 'Ali, Karachi Foods: wants price list'.";
+const NEEDS_BODY =
+	"A body is required, as text: the full text of the note, up to 4,000 characters.";
+const BAD_TAG =
+	"The tag must be one of: call, meeting, order, follow_up, general. Leave it out to use 'general'.";
+
+it.each<[string, Record<string, unknown>, string]>([
+	["list_notes", { cursor: 5 }, BAD_CURSOR],
+	["list_notes", { cursor: null }, BAD_CURSOR],
+	["list_notes", { cursor: "a".repeat(2001) }, BAD_CURSOR],
+	["list_notes", { limit: "ten" }, BAD_LIMIT],
+	["list_notes", { limit: 2.5 }, BAD_LIMIT],
+	["list_notes", { limit: 0 }, BAD_LIMIT],
+	["list_notes", { limit: 51 }, BAD_LIMIT],
+	["get_note", {}, NEEDS_ID],
+	["get_note", { id: 5 }, NEEDS_ID],
+	["delete_note", {}, NEEDS_ID],
+	["delete_note", { id: 5 }, NEEDS_ID],
+	["create_note", { body: "Text" }, NEEDS_TITLE],
+	["create_note", { title: 5, body: "Text" }, NEEDS_TITLE],
+	["create_note", { title: "Ali" }, NEEDS_BODY],
+	["create_note", { title: "Ali", body: 5 }, NEEDS_BODY],
+	["create_note", { title: "Ali", body: "Text", tag: "urgent" }, BAD_TAG],
+	["create_note", { title: "Ali", body: "Text", tag: null }, BAD_TAG],
+])("%s explains how to fix bad input (case %#)", async (tool, args, message) => {
+	const reply = await callTool(tool, args);
+	expect(reply.isError).toBe(true);
+	expect(reply.text).toContain(message);
+	// Zod's default messages start with one of these.
+	expect(reply.text).not.toMatch(/Invalid input|Invalid option|Too small|Too big/);
+});
+
+it("hides storage errors from the model, but logs them", async () => {
+	const failure = new Error("internal KV detail");
+	vi.spyOn(env.NOTES, "list").mockRejectedValue(failure);
+	vi.spyOn(env.NOTES, "get").mockRejectedValue(failure);
+	vi.spyOn(env.NOTES, "put").mockRejectedValue(failure);
+	const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+	const expected: [string, Record<string, unknown>, string][] = [
+		[
+			"list_notes",
+			{},
+			"Couldn't load the notes because of a storage problem. This doesn't mean there are no notes. Try again in a minute, without a cursor.",
+		],
+		[
+			"get_note",
+			{ id: MISSING_ID },
+			"Couldn't read that note because of a storage problem. It may still exist. Try again in a minute.",
+		],
+		[
+			"create_note",
+			{ title: "Ali", body: "Text" },
+			"Couldn't confirm that the note was saved because of a storage problem. Wait a minute and check list_notes before you try again, so it isn't saved twice.",
+		],
+		[
+			"delete_note",
+			{ id: MISSING_ID },
+			"Couldn't confirm that the note was deleted because of a storage problem. It's safe to try again in a minute.",
+		],
+	];
+	for (const [tool, args, message] of expected) {
+		const reply = await callTool(tool, args);
+		expect(reply.isError, tool).toBe(true);
+		expect(reply.text).toBe(message);
+		expect(log).toHaveBeenLastCalledWith(`${tool}: storage error`, failure);
+	}
 });

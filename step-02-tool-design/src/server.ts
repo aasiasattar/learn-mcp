@@ -9,10 +9,18 @@ import {
 	noteSchema,
 	noteSummarySchema,
 	noteTags,
+	readCursor,
 } from "./notes.ts";
 
+const BAD_CURSOR =
+	"That cursor isn't valid. Call list_notes again without a cursor to start from the newest notes.";
+const BAD_LIMIT =
+	"The limit must be a whole number from 1 to 50. Leave it out to get 20 notes.";
+
 const noteId = z
-	.string()
+	.string(
+		"A note ID is required, as text. Use list_notes to find the note, then send its ID exactly as shown.",
+	)
 	.regex(
 		NOTE_ID_PATTERN,
 		"That isn't a note ID. Use list_notes to find the note, then send its ID exactly as shown.",
@@ -43,6 +51,12 @@ function errorResult(text: string) {
 	return { content: [{ type: "text" as const, text }], isError: true };
 }
 
+// Logs the real error for us, and tells the model only what to do next.
+function storageError(tool: string, error: unknown, text: string) {
+	console.error(`${tool}: storage error`, error);
+	return errorResult(text);
+}
+
 function noteNotFound(id: string) {
 	return errorResult(
 		`No note has the ID '${id}'. It may have been deleted. Use list_notes to find the right ID.`,
@@ -64,16 +78,16 @@ export function createServer(): McpServer {
 				"List saved notes about customers, newest notes first. Use this to browse notes or to find a note's ID. Returns each note's ID, title, tag and date, not its full text: use get_note to read one. Returns one page, and says when there are more notes.",
 			inputSchema: z.object({
 				limit: z
-					.number()
-					.int()
-					.min(1)
-					.max(50)
+					.number(BAD_LIMIT)
+					.int(BAD_LIMIT)
+					.min(1, BAD_LIMIT)
+					.max(50, BAD_LIMIT)
 					.default(20)
 					.describe("How many notes to return, from 1 to 50. Defaults to 20."),
 				cursor: z
-					.string()
-					.min(1)
-					.max(1000)
+					.string(BAD_CURSOR)
+					.trim()
+					.max(2000, BAD_CURSOR)
 					.optional()
 					.describe(
 						"Where the next page starts. Send the cursor from the previous list_notes result, or leave it out for the newest notes.",
@@ -93,15 +107,18 @@ export function createServer(): McpServer {
 			annotations: readAnnotations,
 		},
 		async ({ limit, cursor }) => {
+			// An empty cursor means no cursor: some models send "" for a field they don't need.
+			const kvCursor = cursor ? await readCursor(cursor) : undefined;
+			if (kvCursor === null) return errorResult(BAD_CURSOR);
+
 			let page: Awaited<ReturnType<typeof listNotes>>;
 			try {
-				page = await listNotes(limit, cursor);
+				page = await listNotes(limit, kvCursor);
 			} catch (error) {
-				// Without a cursor, a bad cursor can't be the cause, so don't hide the error.
-				if (cursor === undefined) throw error;
-				console.error("list_notes failed with a cursor", error);
-				return errorResult(
-					"Couldn't load that page. Call list_notes again without a cursor to start from the newest notes.",
+				return storageError(
+					"list_notes",
+					error,
+					"Couldn't load the notes because of a storage problem. This doesn't mean there are no notes. Try again in a minute, without a cursor.",
 				);
 			}
 
@@ -136,7 +153,16 @@ export function createServer(): McpServer {
 			annotations: readAnnotations,
 		},
 		async ({ id }) => {
-			const note = await getNote(id);
+			let note: Awaited<ReturnType<typeof getNote>>;
+			try {
+				note = await getNote(id);
+			} catch (error) {
+				return storageError(
+					"get_note",
+					error,
+					"Couldn't read that note because of a storage problem. It may still exist. Try again in a minute.",
+				);
+			}
 			if (!note) return noteNotFound(id);
 			return result(
 				`${note.title}\nID: ${note.id} | Tag: ${note.tag} | Created: ${note.created_at}\n\n${note.body}`,
@@ -153,7 +179,9 @@ export function createServer(): McpServer {
 				"Save a new note about a customer. Use this when the user asks to save, add, write down or remember something, such as a call, a meeting or a follow-up. Returns the new note's ID. Doesn't change existing notes.",
 			inputSchema: z.object({
 				title: z
-					.string()
+					.string(
+						"A title is required, as text. Include the customer or company name, for example 'Ali, Karachi Foods: wants price list'.",
+					)
 					.trim()
 					.min(1, "The title can't be empty or only spaces.")
 					.max(100, "The title can't be longer than 100 characters.")
@@ -161,13 +189,18 @@ export function createServer(): McpServer {
 						"A short title that includes the customer or company name, for example 'Ali, Karachi Foods: wants price list'. list_notes shows only titles, so the name is how the note is found later.",
 					),
 				body: z
-					.string()
+					.string(
+						"A body is required, as text: the full text of the note, up to 4,000 characters.",
+					)
 					.trim()
 					.min(1, "The note's text can't be empty or only spaces.")
 					.max(4000, "The note's text can't be longer than 4,000 characters.")
 					.describe("The full text of the note, up to 4,000 characters."),
 				tag: z
-					.enum(noteTags)
+					.enum(
+						noteTags,
+						`The tag must be one of: ${noteTags.join(", ")}. Leave it out to use 'general'.`,
+					)
 					.default("general")
 					.describe(
 						"What the note is about. Use 'follow_up' for something still to be done. Defaults to 'general'.",
@@ -182,7 +215,17 @@ export function createServer(): McpServer {
 			},
 		},
 		async (input) => {
-			const { body: _body, ...summary } = await createNote(input);
+			let note: Awaited<ReturnType<typeof createNote>>;
+			try {
+				note = await createNote(input);
+			} catch (error) {
+				return storageError(
+					"create_note",
+					error,
+					"Couldn't confirm that the note was saved because of a storage problem. Wait a minute and check list_notes before you try again, so it isn't saved twice.",
+				);
+			}
+			const { body: _body, ...summary } = note;
 			return result(
 				`Saved the note ${JSON.stringify(summary.title)} with ID ${summary.id}. It can take a minute to appear in list_notes.`,
 				summary,
@@ -209,7 +252,16 @@ export function createServer(): McpServer {
 			},
 		},
 		async ({ id }) => {
-			const note = await deleteNote(id);
+			let note: Awaited<ReturnType<typeof deleteNote>>;
+			try {
+				note = await deleteNote(id);
+			} catch (error) {
+				return storageError(
+					"delete_note",
+					error,
+					"Couldn't confirm that the note was deleted because of a storage problem. It's safe to try again in a minute.",
+				);
+			}
 			if (!note) return noteNotFound(id);
 			return result(
 				`Deleted the note ${JSON.stringify(note.title)} (${note.id}). It can still appear in list_notes for about a minute.`,
