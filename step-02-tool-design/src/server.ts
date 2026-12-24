@@ -6,6 +6,8 @@ import {
 	getNote,
 	listNotes,
 	NOTE_ID_PATTERN,
+	noteSchema,
+	noteSummarySchema,
 	noteTags,
 } from "./notes.ts";
 
@@ -19,12 +21,26 @@ const noteId = z
 		"The note's ID, exactly as list_notes or create_note returned it, for example 'note_8213456789012_3f9a1c2b'.",
 	);
 
-function textResult(text: string) {
-	return { content: [{ type: "text" as const, text }] };
+// Hints for the host, which decides when to ask the user. They describe the
+// tool but don't enforce anything. All notes tools use only our own KV, so
+// openWorldHint is false on each one.
+const readAnnotations = {
+	readOnlyHint: true, // Only reads notes.
+	destructiveHint: false, // Can't remove or overwrite anything.
+	idempotentHint: true, // Reading again changes nothing.
+	openWorldHint: false,
+};
+
+// The text is for people, and for clients that don't read structuredContent.
+function result<T extends Record<string, unknown>>(
+	text: string,
+	structuredContent: T,
+) {
+	return { content: [{ type: "text" as const, text }], structuredContent };
 }
 
 function errorResult(text: string) {
-	return { ...textResult(text), isError: true };
+	return { content: [{ type: "text" as const, text }], isError: true };
 }
 
 function noteNotFound(id: string) {
@@ -63,6 +79,18 @@ export function createServer(): McpServer {
 						"Where the next page starts. Send the cursor from the previous list_notes result, or leave it out for the newest notes.",
 					),
 			}),
+			outputSchema: z.object({
+				notes: z
+					.array(noteSummarySchema)
+					.describe("The notes on this page, newest first, without their full text."),
+				next_cursor: z
+					.string()
+					.optional()
+					.describe(
+						"Only present when there are more notes. Send it as cursor to get the next page.",
+					),
+			}),
+			annotations: readAnnotations,
 		},
 		async ({ limit, cursor }) => {
 			let page: Awaited<ReturnType<typeof listNotes>>;
@@ -90,7 +118,10 @@ export function createServer(): McpServer {
 			const footer = nextCursor
 				? `There are more notes. For the next page, call list_notes with cursor '${nextCursor}'.`
 				: "There are no more notes.";
-			return textResult([heading, ...lines, footer].join("\n"));
+			return result([heading, ...lines, footer].join("\n"), {
+				notes,
+				next_cursor: nextCursor,
+			});
 		},
 	);
 
@@ -101,12 +132,15 @@ export function createServer(): McpServer {
 			description:
 				"Get one saved note with its full text. Use this when the user asks what a note says or needs its details. Needs the note's ID: if you don't have it, find it with list_notes.",
 			inputSchema: z.object({ id: noteId }),
+			outputSchema: noteSchema,
+			annotations: readAnnotations,
 		},
 		async ({ id }) => {
 			const note = await getNote(id);
 			if (!note) return noteNotFound(id);
-			return textResult(
+			return result(
 				`${note.title}\nID: ${note.id} | Tag: ${note.tag} | Created: ${note.created_at}\n\n${note.body}`,
+				note,
 			);
 		},
 	);
@@ -139,11 +173,19 @@ export function createServer(): McpServer {
 						"What the note is about. Use 'follow_up' for something still to be done. Defaults to 'general'.",
 					),
 			}),
+			outputSchema: noteSummarySchema,
+			annotations: {
+				readOnlyHint: false, // Saves a note.
+				destructiveHint: false, // Only adds. Existing notes stay as they are.
+				idempotentHint: false, // Calling it twice saves two notes.
+				openWorldHint: false,
+			},
 		},
 		async (input) => {
-			const note = await createNote(input);
-			return textResult(
-				`Saved the note ${JSON.stringify(note.title)} with ID ${note.id}. It can take a minute to appear in list_notes.`,
+			const { body: _body, ...summary } = await createNote(input);
+			return result(
+				`Saved the note ${JSON.stringify(summary.title)} with ID ${summary.id}. It can take a minute to appear in list_notes.`,
+				summary,
 			);
 		},
 	);
@@ -155,12 +197,23 @@ export function createServer(): McpServer {
 			description:
 				"Permanently delete one saved note. This can't be undone. Use this only when the user asks to delete or remove a specific note. Needs the note's ID: if you don't have it, find it with list_notes.",
 			inputSchema: z.object({ id: noteId }),
+			outputSchema: z.object({
+				id: z.string().describe("The ID of the note that was deleted."),
+				title: z.string().describe("The title of the note that was deleted."),
+			}),
+			annotations: {
+				readOnlyHint: false, // Removes a note.
+				destructiveHint: true, // The note can't be brought back.
+				idempotentHint: true, // Deleting it again removes nothing more.
+				openWorldHint: false,
+			},
 		},
 		async ({ id }) => {
 			const note = await deleteNote(id);
 			if (!note) return noteNotFound(id);
-			return textResult(
+			return result(
 				`Deleted the note ${JSON.stringify(note.title)} (${note.id}). It can still appear in list_notes for about a minute.`,
+				{ id: note.id, title: note.title },
 			);
 		},
 	);

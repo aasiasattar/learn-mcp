@@ -11,19 +11,28 @@ export const noteTags = [
 
 // What list_notes shows. KV keeps it as metadata beside each key, so listing
 // never has to load the full text.
-const noteSummarySchema = z.object({
-	title: z.string(),
-	tag: z.enum(noteTags),
-	created_at: z.string(),
+const noteMetadataSchema = z.object({
+	title: z.string().describe("The note's title."),
+	tag: z.enum(noteTags).describe("What the note is about."),
+	created_at: z
+		.string()
+		.describe("When the note was created, in UTC, as ISO 8601."),
 });
 
-const noteSchema = noteSummarySchema.extend({
-	id: z.string(),
-	body: z.string(),
+// These two also describe the tools' structured output, so the stored notes,
+// the TypeScript types and what the model is told can't drift apart.
+export const noteSummarySchema = noteMetadataSchema.extend({
+	id: z
+		.string()
+		.describe("The note's ID. Send it to get_note or delete_note."),
+});
+
+export const noteSchema = noteSummarySchema.extend({
+	body: z.string().describe("The full text of the note."),
 });
 
 export type Note = z.infer<typeof noteSchema>;
-export type NoteSummary = Omit<Note, "body">;
+export type NoteSummary = z.infer<typeof noteSummarySchema>;
 export type NewNote = Pick<Note, "title" | "body" | "tag">;
 
 export const NOTE_ID_PATTERN = /^note_\d{13}_[0-9a-f]{8}$/;
@@ -64,7 +73,7 @@ export async function listNotes(
 	const page = await env.NOTES.list({ prefix: KEY_PREFIX, limit, cursor });
 	const notes = page.keys.map((key) => ({
 		id: key.name.slice(KEY_PREFIX.length),
-		...noteSummarySchema.parse(key.metadata),
+		...noteMetadataSchema.parse(key.metadata),
 	}));
 	return { notes, nextCursor: page.list_complete ? undefined : page.cursor };
 }

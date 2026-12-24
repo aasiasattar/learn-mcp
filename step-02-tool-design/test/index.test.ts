@@ -8,8 +8,21 @@ const MISSING_ID = "note_0000000000000_00000000";
 type ToolReply = {
 	result: {
 		content: { type: string; text: string }[];
+		structuredContent?: Record<string, unknown>;
 		isError?: boolean;
 	};
+};
+
+type ListedTool = {
+	name: string;
+	annotations?: Record<string, boolean>;
+	outputSchema?: JsonSchema;
+};
+
+type JsonSchema = {
+	description?: string;
+	properties?: Record<string, JsonSchema>;
+	items?: JsonSchema;
 };
 
 // Sends one request to the Worker, as an MCP client would.
@@ -52,13 +65,21 @@ async function send<T>(
 async function callTool(
 	name: string,
 	args: Record<string, unknown> = {},
-): Promise<{ text: string; isError: boolean }> {
+): Promise<{
+	text: string;
+	data: Record<string, unknown> | undefined;
+	isError: boolean;
+}> {
 	const { result } = await send<ToolReply>(
 		"tools/call",
 		{ name, arguments: args },
 		{ "Mcp-Name": name },
 	);
-	return { text: result.content[0]?.text ?? "", isError: result.isError ?? false };
+	return {
+		text: result.content[0]?.text ?? "",
+		data: result.structuredContent,
+		isError: result.isError ?? false,
+	};
 }
 
 async function createNote(args: Record<string, unknown>): Promise<string> {
@@ -67,6 +88,21 @@ async function createNote(args: Record<string, unknown>): Promise<string> {
 	const id = reply.text.match(/note_\d{13}_[0-9a-f]{8}/)?.[0];
 	if (!id) throw new Error(`No note ID in: ${reply.text}`);
 	return id;
+}
+
+async function listTools(): Promise<ListedTool[]> {
+	const reply = await send<{ result: { tools: ListedTool[] } }>("tools/list", {});
+	return reply.result.tools;
+}
+
+// Returns the path of every field that has no description.
+function undescribedFields(schema: JsonSchema, path = ""): string[] {
+	const inside = schema.items ? undescribedFields(schema.items, `${path}[]`) : [];
+	const fields = Object.entries(schema.properties ?? {}).flatMap(([name, field]) => {
+		const here = `${path}.${name}`;
+		return [...(field.description ? [] : [here]), ...undescribedFields(field, here)];
+	});
+	return [...inside, ...fields];
 }
 
 // Each test starts with no notes. This is a local KV, never the online one.
@@ -81,11 +117,7 @@ it("serves only /mcp", async () => {
 });
 
 it("offers exactly the four notes tools", async () => {
-	const reply = await send<{ result: { tools: { name: string }[] } }>(
-		"tools/list",
-		{},
-	);
-	expect(reply.result.tools.map((tool) => tool.name).sort()).toEqual([
+	expect((await listTools()).map((tool) => tool.name).sort()).toEqual([
 		"create_note",
 		"delete_note",
 		"get_note",
@@ -178,4 +210,80 @@ it.each([
 it("accepts a title and body at their exact limits", async () => {
 	// Urdu letters take more bytes, so this also checks KV's 1,024-byte metadata limit.
 	await createNote({ title: "ع".repeat(100), body: "ع".repeat(4000) });
+});
+
+it("sets all four hints on every tool", async () => {
+	const hints = Object.fromEntries(
+		(await listTools()).map((tool) => [tool.name, tool.annotations]),
+	);
+	const read = {
+		readOnlyHint: true,
+		destructiveHint: false,
+		idempotentHint: true,
+		openWorldHint: false,
+	};
+	expect(hints).toEqual({
+		list_notes: read,
+		get_note: read,
+		create_note: {
+			readOnlyHint: false,
+			destructiveHint: false,
+			idempotentHint: false,
+			openWorldHint: false,
+		},
+		delete_note: {
+			readOnlyHint: false,
+			destructiveHint: true,
+			idempotentHint: true,
+			openWorldHint: false,
+		},
+	});
+});
+
+it("describes every output field of every tool", async () => {
+	for (const { name, outputSchema } of await listTools()) {
+		expect(Object.keys(outputSchema?.properties ?? {}), name).not.toHaveLength(0);
+		expect(undescribedFields(outputSchema ?? {}), name).toEqual([]);
+	}
+});
+
+it("returns structured content from every tool", async () => {
+	const title = "Ali, Karachi Foods: wants price list";
+	const created = await callTool("create_note", { title, body: "Friday.", tag: "call" });
+	const summary = {
+		id: expect.stringMatching(/^note_\d{13}_[0-9a-f]{8}$/),
+		title,
+		tag: "call",
+		created_at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/),
+	};
+	// toEqual also fails on extra fields, so the full text can't slip in.
+	expect(created.data).toEqual(summary);
+	const id = created.data?.id;
+
+	expect((await callTool("list_notes")).data).toEqual({ notes: [created.data] });
+	expect((await callTool("get_note", { id })).data).toEqual({
+		...created.data,
+		body: "Friday.",
+	});
+	expect((await callTool("delete_note", { id })).data).toEqual({ id, title });
+	expect((await callTool("list_notes")).data).toEqual({ notes: [] });
+});
+
+it("returns next_cursor only when there are more notes", async () => {
+	const ids = [
+		await createNote({ title: "One", body: "Text" }),
+		await createNote({ title: "Two", body: "Text" }),
+	];
+
+	const first = await callTool("list_notes", { limit: 1 });
+	expect(first.data?.next_cursor).toEqual(expect.any(String));
+
+	const second = await callTool("list_notes", {
+		limit: 1,
+		cursor: first.data?.next_cursor,
+	});
+	expect(second.data).not.toHaveProperty("next_cursor");
+
+	const seen = [first, second].flatMap((page) => page.data?.notes as { id: string }[]);
+	expect(seen.map((note) => note.id).sort()).toEqual(ids.sort());
 });
