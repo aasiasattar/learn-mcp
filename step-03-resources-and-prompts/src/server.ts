@@ -1,10 +1,17 @@
-import { McpServer } from "@modelcontextprotocol/server";
+import {
+	McpServer,
+	ProtocolError,
+	ProtocolErrorCode,
+	ResourceNotFoundError,
+	ResourceTemplate,
+} from "@modelcontextprotocol/server";
 import { z } from "zod";
 import {
 	createNote,
 	deleteNote,
 	getNote,
 	listNotes,
+	type Note,
 	NOTE_ID_PATTERN,
 	noteSchema,
 	noteSummarySchema,
@@ -16,6 +23,10 @@ const BAD_CURSOR =
 	"That cursor isn't valid. Call list_notes again without a cursor to start from the newest notes.";
 const BAD_LIMIT =
 	"The limit must be a whole number from 1 to 50. Leave it out to get 20 notes.";
+
+const NOTE_URI_PREFIX = "note://";
+const NOTE_MIME_TYPE = "text/plain";
+const RESOURCES_PER_PAGE = 50;
 
 const noteId = z
 	.string(
@@ -63,8 +74,94 @@ function noteNotFound(id: string) {
 	);
 }
 
+// Used by get_note and by the resource, so both show a note the same way.
+function noteText(note: Note): string {
+	return `${note.title}\nID: ${note.id} | Tag: ${note.tag} | Created: ${note.created_at}\n\n${note.body}`;
+}
+
+// Resources have no isError result, so they fail with a JSON-RPC error. The SDK
+// sends an ordinary error's message to the client, so we never let one through.
+function resourceStorageError(method: string, error: unknown, text: string) {
+	console.error(`${method}: storage error`, error);
+	return new ProtocolError(ProtocolErrorCode.InternalError, text);
+}
+
+function registerNoteResources(server: McpServer) {
+	server.registerResource(
+		"note",
+		// The SDK's own list option drops the page cursor, so we list notes below.
+		new ResourceTemplate(`${NOTE_URI_PREFIX}{id}`, { list: undefined }),
+		{
+			title: "Customer note",
+			description:
+				"One saved note about a customer, with its title, tag, date and full text.",
+			mimeType: NOTE_MIME_TYPE,
+		},
+		async (uri, { id }) => {
+			// An ID that we could never have made can't exist, so don't ask KV.
+			if (typeof id !== "string" || !NOTE_ID_PATTERN.test(id)) {
+				throw new ResourceNotFoundError(uri.href);
+			}
+			let note: Note | null;
+			try {
+				note = await getNote(id);
+			} catch (error) {
+				throw resourceStorageError(
+					"resources/read",
+					error,
+					"Couldn't read that note because of a storage problem. It may still exist. Try again in a minute.",
+				);
+			}
+			if (!note) throw new ResourceNotFoundError(uri.href);
+			return {
+				contents: [
+					{ uri: uri.href, mimeType: NOTE_MIME_TYPE, text: noteText(note) },
+				],
+			};
+		},
+	);
+
+	// Replaces the SDK's list handler, so it must list every resource we offer.
+	// Keep it after registerResource, which refuses to run if a handler exists.
+	server.server.setRequestHandler("resources/list", async ({ params }) => {
+		const cursor = params?.cursor;
+		const kvCursor =
+			cursor === undefined ? undefined : await readCursor(cursor);
+		if (kvCursor === null) {
+			throw new ProtocolError(
+				ProtocolErrorCode.InvalidParams,
+				"That cursor isn't valid. List the resources again without a cursor.",
+			);
+		}
+
+		let page: Awaited<ReturnType<typeof listNotes>>;
+		try {
+			page = await listNotes(RESOURCES_PER_PAGE, kvCursor);
+		} catch (error) {
+			throw resourceStorageError(
+				"resources/list",
+				error,
+				"Couldn't list the notes because of a storage problem. Try again in a minute.",
+			);
+		}
+		return {
+			resources: page.notes.map((note) => ({
+				uri: NOTE_URI_PREFIX + note.id,
+				name: note.id,
+				title: note.title,
+				description: `Tag: ${note.tag} | Created: ${note.created_at}`,
+				mimeType: NOTE_MIME_TYPE,
+				// Notes are never edited, so the creation date is also the last change.
+				annotations: { lastModified: note.created_at },
+			})),
+			nextCursor: page.nextCursor,
+		};
+	});
+}
+
 // Called once per request, so no request can see another request's server.
-export function createServer(): McpServer {
+// notesChanged tells listening clients that the list of note resources changed.
+export function createServer(notesChanged: () => void): McpServer {
 	const server = new McpServer({
 		name: "learn-mcp-step-03",
 		version: "1.0.0",
@@ -164,10 +261,7 @@ export function createServer(): McpServer {
 				);
 			}
 			if (!note) return noteNotFound(id);
-			return result(
-				`${note.title}\nID: ${note.id} | Tag: ${note.tag} | Created: ${note.created_at}\n\n${note.body}`,
-				note,
-			);
+			return result(noteText(note), note);
 		},
 	);
 
@@ -225,6 +319,7 @@ export function createServer(): McpServer {
 					"Couldn't confirm that the note was saved because of a storage problem. Wait a minute and check list_notes before you try again, so it isn't saved twice.",
 				);
 			}
+			notesChanged();
 			const { body: _body, ...summary } = note;
 			return result(
 				`Saved the note ${JSON.stringify(summary.title)} with ID ${summary.id}. It can take a minute to appear in list_notes.`,
@@ -263,12 +358,15 @@ export function createServer(): McpServer {
 				);
 			}
 			if (!note) return noteNotFound(id);
+			notesChanged();
 			return result(
 				`Deleted the note ${JSON.stringify(note.title)} (${note.id}). It can still appear in list_notes for about a minute.`,
 				{ id: note.id, title: note.title },
 			);
 		},
 	);
+
+	registerNoteResources(server);
 
 	return server;
 }

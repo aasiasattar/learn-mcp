@@ -1,5 +1,7 @@
+import { createExecutionContext } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import worker from "../src/index.ts";
 
 const PROTOCOL_VERSION = "2026-07-28";
 const MISSING_ID = "note_0000000000000_00000000";
@@ -25,14 +27,27 @@ type JsonSchema = {
 	items?: JsonSchema;
 };
 
+type TestRequest = Request<unknown, IncomingRequestCfProperties>;
+
+// Normally each request reaches the Worker as its own request, as it does online.
+const asOwnRequest = (request: TestRequest) => exports.default.fetch(request);
+
+// Calls the Worker inside the test's own request. Only the notification test
+// needs this: in tests, the Workers runtime won't let one request wake a stream
+// reader that belongs to another. Over real HTTP it does, so check that by hand.
+const insideTest = (request: TestRequest) =>
+	worker.fetch(request, env, createExecutionContext());
+
+let sendToWorker: (request: TestRequest) => Promise<Response> = asOwnRequest;
+
 // Sends one request to the Worker, as an MCP client would.
 // There is no handshake: each request carries its own version and capabilities.
-async function send<T>(
+async function post(
 	method: string,
 	params: Record<string, unknown>,
 	extraHeaders: Record<string, string> = {},
-): Promise<T> {
-	const response = await exports.default.fetch("http://localhost/mcp", {
+): Promise<Response> {
+	const request = new Request<unknown, IncomingRequestCfProperties>("http://localhost/mcp", {
 		method: "POST",
 		headers: {
 			// Real clients always send Host. A request built in a test doesn't, and
@@ -58,8 +73,17 @@ async function send<T>(
 			},
 		}),
 	});
+	const response = await sendToWorker(request);
 	expect(response.status).toBe(200);
-	return response.json<T>();
+	return response;
+}
+
+async function send<T>(
+	method: string,
+	params: Record<string, unknown>,
+	extraHeaders: Record<string, string> = {},
+): Promise<T> {
+	return (await post(method, params, extraHeaders)).json<T>();
 }
 
 async function callTool(
@@ -112,6 +136,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+	sendToWorker = asOwnRequest;
 	vi.restoreAllMocks();
 });
 
@@ -401,5 +426,188 @@ it("hides storage errors from the model, but logs them", async () => {
 		expect(reply.isError, tool).toBe(true);
 		expect(reply.text).toBe(message);
 		expect(log).toHaveBeenLastCalledWith(`${tool}: storage error`, failure);
+	}
+});
+
+type RpcError = { code: number; message: string; data?: { uri?: string } };
+
+type ResourceList = {
+	result?: {
+		resources: { uri: string; name: string; title?: string; description?: string }[];
+		nextCursor?: string;
+	};
+	error?: RpcError;
+};
+
+type ResourceRead = {
+	result?: { contents: { uri: string; mimeType?: string; text?: string }[] };
+	error?: RpcError;
+};
+
+function listResources(cursor?: string): Promise<ResourceList> {
+	return send("resources/list", cursor === undefined ? {} : { cursor });
+}
+
+function readResource(uri: string): Promise<ResourceRead> {
+	return send("resources/read", { uri }, { "Mcp-Name": uri });
+}
+
+it("offers one resource template for notes", async () => {
+	const reply = await send<{
+		result: { resourceTemplates: { uriTemplate: string }[] };
+	}>("resources/templates/list", {});
+	expect(reply.result.resourceTemplates.map((t) => t.uriTemplate)).toEqual([
+		"note://{id}",
+	]);
+});
+
+it("lists a note as a resource, and reads it back by its URI", async () => {
+	const id = await createNote({
+		title: "Ali, Karachi Foods: wants price list",
+		body: "SECRET-BODY-TEXT",
+		tag: "call",
+	});
+	const uri = `note://${id}`;
+
+	const list = await listResources();
+	expect(list.result?.resources).toEqual([
+		expect.objectContaining({
+			uri,
+			title: "Ali, Karachi Foods: wants price list",
+			description: expect.stringContaining("Tag: call"),
+		}),
+	]);
+	expect(list.result).not.toHaveProperty("nextCursor");
+	expect(JSON.stringify(list)).not.toContain("SECRET-BODY-TEXT");
+
+	const read = await readResource(uri);
+	// The same text as get_note, so a note looks the same both ways.
+	const { text } = await callTool("get_note", { id });
+	expect(text).toContain("SECRET-BODY-TEXT");
+	expect(read.result?.contents).toEqual([{ uri, mimeType: "text/plain", text }]);
+});
+
+it("lists many notes in pages of 50", async () => {
+	const ids = await Promise.all(
+		Array.from({ length: 51 }, (_, i) => createNote({ title: `Note ${i}`, body: "Text" })),
+	);
+
+	const first = await listResources();
+	expect(first.result?.resources).toHaveLength(50);
+	expect(first.result?.nextCursor).toEqual(expect.any(String));
+
+	const second = await listResources(first.result?.nextCursor);
+	expect(second.result?.resources).toHaveLength(1);
+	expect(second.result).not.toHaveProperty("nextCursor");
+
+	const seen = [first, second].flatMap((page) => page.result?.resources ?? []);
+	expect(seen.map((r) => r.uri).sort()).toEqual(ids.map((id) => `note://${id}`).sort());
+});
+
+it.each(["page2", "", "00000000.page2"])(
+	"refuses the resource cursor '%s', which it didn't make",
+	async (cursor) => {
+		const { error } = await listResources(cursor);
+		expect(error?.code).toBe(-32602);
+		expect(error?.message).toContain("cursor");
+	},
+);
+
+it("says a missing, malformed or deleted note resource is not found", async () => {
+	const deleted = await createNote({ title: "Delete me", body: "Text" });
+	await callTool("delete_note", { id: deleted });
+
+	for (const id of [MISSING_ID, "Ali", deleted]) {
+		const uri = `note://${id}`;
+		const reply = await readResource(uri);
+		// Never an empty result: a client couldn't tell it from an empty note.
+		expect(reply.result, uri).toBeUndefined();
+		expect(reply.error, uri).toMatchObject({ code: -32602, data: { uri } });
+	}
+});
+
+it("hides storage errors from resource clients, but logs them", async () => {
+	const failure = new Error("internal KV detail");
+	vi.spyOn(env.NOTES, "list").mockRejectedValue(failure);
+	vi.spyOn(env.NOTES, "get").mockRejectedValue(failure);
+	const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+	const list = await listResources();
+	expect(list.error?.code).toBe(-32603);
+	expect(list.error?.message).toContain("storage problem");
+	expect(log).toHaveBeenLastCalledWith("resources/list: storage error", failure);
+
+	const read = await readResource(`note://${MISSING_ID}`);
+	expect(read.error?.code).toBe(-32603);
+	expect(read.error?.message).toContain("storage problem");
+	expect(log).toHaveBeenLastCalledWith("resources/read: storage error", failure);
+
+	expect(JSON.stringify([list, read])).not.toContain("internal KV detail");
+});
+
+// Opens a subscriptions/listen stream. next() returns the next message's method,
+// or null if none arrives in time.
+async function listen() {
+	const response = await post("subscriptions/listen", {
+		notifications: { resourcesListChanged: true },
+	});
+	if (!response.body) throw new Error("The stream has no body");
+	const reader = response.body.getReader();
+	const decoder = new TextDecoder();
+	const methods: string[] = [];
+	let buffer = "";
+	let ended = false;
+	// Reads in the background, so a wait that times out loses nothing.
+	const pump = (async () => {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			buffer += decoder.decode(value, { stream: true });
+			const lines = buffer.split("\n");
+			buffer = lines.pop() ?? "";
+			for (const line of lines) {
+				if (!line.startsWith("data:")) continue;
+				methods.push((JSON.parse(line.slice(5)) as { method: string }).method);
+			}
+		}
+	})().finally(() => {
+		ended = true;
+	});
+	return {
+		async next(timeoutMs = 5000): Promise<string | null> {
+			const deadline = Date.now() + timeoutMs;
+			while (methods.length === 0 && !ended && Date.now() < deadline) {
+				await new Promise((resolve) => setTimeout(resolve, 5));
+			}
+			return methods.shift() ?? null;
+		},
+		async close() {
+			await reader.cancel();
+			await pump;
+		},
+	};
+}
+
+it("tells listening clients when a note is created or deleted, and only then", async () => {
+	const CHANGED = "notifications/resources/list_changed";
+	sendToWorker = insideTest;
+	const stream = await listen();
+	try {
+		expect(await stream.next()).toBe("notifications/subscriptions/acknowledged");
+
+		const id = await createNote({ title: "Ali", body: "Text" });
+		expect(await stream.next()).toBe(CHANGED);
+
+		// None of these changes the list, so none may send anything.
+		await callTool("get_note", { id });
+		await callTool("delete_note", { id: MISSING_ID });
+		await callTool("create_note", { title: "   ", body: "Text" });
+		expect(await stream.next(200)).toBeNull();
+
+		await callTool("delete_note", { id });
+		expect(await stream.next()).toBe(CHANGED);
+		expect(await stream.next(200)).toBeNull();
+	} finally {
+		await stream.close();
 	}
 });
